@@ -114,6 +114,17 @@ if `NOTIFY_URL` is set, and waits. Repeat steps 2 and 3 (`cookies.txt`, then
 `login`): the running service notices the new cookies within 30 seconds and
 resumes where it stopped. There is no need to restart it.
 
+If sessions keep expiring after a few days, run the diagnostic and keep its
+output: it shows how Amazon answers with the saved session, without printing
+any cookie or token value.
+
+```bash
+docker exec amazon-photos-backup amazon-photos-backup diagnose
+```
+
+The logs also list every cookie Amazon sets or deletes (names only):
+`msg="Amazon changed a session cookie"`.
+
 ## Configuration
 
 Environment variables, set in `docker-compose.yml`:

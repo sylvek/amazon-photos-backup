@@ -185,6 +185,14 @@ func (f *Fake) serveAPI(w http.ResponseWriter, r *http.Request) {
 		f.rotations++
 		http.SetCookie(w, &http.Cookie{Name: "session-id", Value: fmt.Sprintf("rot-%d", f.rotations), Path: "/"})
 	}
+	if r.URL.Path == "/photos/auth/token" {
+		if !f.authed(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "unauthenticated"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"access_token": f.ValidAT, "expires_in": 3600, "token_type": "bearer"})
+		return
+	}
 	if r.URL.Path == "/photos/" {
 		if !f.authed(r) {
 			http.Redirect(w, r, "/ap/signin?openid.return_to=photos", http.StatusFound)

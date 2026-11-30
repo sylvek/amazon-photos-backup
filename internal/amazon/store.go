@@ -23,6 +23,28 @@ type Store struct {
 	cookies map[string]string
 	dirty   bool
 	modTime time.Time // mtime of the file as we last read or wrote it
+	changes []Change  // changes Amazon made through Set-Cookie, not yet reported
+}
+
+// Change describes one cookie Amazon set or deleted. It never holds the
+// value, so it can be logged.
+type Change struct {
+	Name    string
+	Action  string // "set" or "deleted"
+	Host    string // host that sent the Set-Cookie header
+	Domain  string // Domain attribute, empty if absent
+	Path    string // Path attribute, empty if absent
+	Expires time.Time
+	MaxAge  int
+}
+
+// TakeChanges returns the cookie changes recorded since the last call.
+func (s *Store) TakeChanges() []Change {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.changes
+	s.changes = nil
+	return out
 }
 
 type storeFile struct {
@@ -220,6 +242,12 @@ func (j *jar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	j.store.mu.Lock()
 	defer j.store.mu.Unlock()
 	now := time.Now()
+	record := func(c *http.Cookie, action string) {
+		j.store.changes = append(j.store.changes, Change{
+			Name: c.Name, Action: action, Host: u.Hostname(), Domain: c.Domain,
+			Path: c.Path, Expires: c.Expires, MaxAge: c.MaxAge,
+		})
+	}
 	for _, c := range cookies {
 		if c.Name == "" {
 			continue
@@ -228,6 +256,7 @@ func (j *jar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			if _, ok := j.store.cookies[c.Name]; ok {
 				delete(j.store.cookies, c.Name)
 				j.store.dirty = true
+				record(c, "deleted")
 			}
 			continue
 		}
@@ -238,6 +267,7 @@ func (j *jar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		if j.store.cookies[c.Name] != value {
 			j.store.cookies[c.Name] = value
 			j.store.dirty = true
+			record(c, "set")
 		}
 	}
 }

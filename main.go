@@ -26,6 +26,8 @@ Commands:
                 check them with Amazon and save them
   once          Run a single backup and exit
   status        Show the state of the backup
+  diagnose      Show how Amazon answers with the saved session (no secrets
+                are printed), to investigate session problems
   healthcheck   Exit non-zero when the backup needs attention
 
 Environment:
@@ -110,6 +112,13 @@ func run(args []string) int {
 
 	case "status":
 		return printStatus(cfg)
+
+	case "diagnose":
+		if err := daemon.Diagnose(ctx, cfg, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "diagnose:", err)
+			return 1
+		}
+		return 0
 
 	case "healthcheck":
 		if err := daemon.Healthcheck(cfg, time.Now()); err != nil {

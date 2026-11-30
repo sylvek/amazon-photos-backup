@@ -474,3 +474,44 @@ func TestStatusSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestCookieChangesAreLoggedWithoutValues(t *testing.T) {
+	f := amazontest.New(t)
+	f.RotateSessionID = true
+	cfg := testConfig(t, f)
+	login(t, cfg, f.Cookies())
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	if _, err := Once(context.Background(), cfg, log); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "Amazon changed a session cookie") || !strings.Contains(out, "name=session-id") {
+		t.Errorf("cookie change not logged:\n%s", out)
+	}
+	if strings.Contains(out, "rot-") || strings.Contains(out, "valid-token") {
+		t.Errorf("a cookie value leaked into the logs:\n%s", out)
+	}
+}
+
+func TestDiagnose(t *testing.T) {
+	f := amazontest.New(t)
+	f.RotateSessionID = true
+	cfg := testConfig(t, f)
+	login(t, cfg, f.Cookies())
+	var out bytes.Buffer
+	if err := Diagnose(context.Background(), cfg, &out); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{"Stored cookies: at-acbfr session-id ubid-acbfr", "GET /photos/\n", "GET /photos/auth/token", "same value as cookie at-acbfr", "GET /drive/v1/nodes"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output lacks %q:\n%s", want, text)
+		}
+	}
+	for _, secret := range []string{"valid-token", "rot-", "111-2222222"} {
+		if strings.Contains(text, secret) {
+			t.Errorf("output leaks %q", secret)
+		}
+	}
+}

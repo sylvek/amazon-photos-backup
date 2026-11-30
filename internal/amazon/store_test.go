@@ -2,10 +2,12 @@ package amazon
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -166,5 +168,33 @@ func TestStoreSaveDoesNotClobberNewerFile(t *testing.T) {
 	}
 	if daemon.Get("at-acbfr") != "fresh" {
 		t.Errorf("daemon did not pick up newer cookies: at=%q", daemon.Get("at-acbfr"))
+	}
+}
+
+func TestJarRecordsChangesWithoutValues(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "c.json"))
+	s.Replace(map[string]string{"session-id": "old", "x-acbfr": "keep", "gone": "x"})
+	jar := s.Jar("amazon.fr")
+	jar.SetCookies(mustURL(t, "https://www.amazon.fr/photos/"), []*http.Cookie{
+		{Name: "session-id", Value: "secret-new", Domain: ".amazon.fr", Path: "/"},
+		{Name: "x-acbfr", Value: "keep"}, // unchanged: not a change
+		{Name: "gone", MaxAge: -1, Path: "/photos"},
+	})
+	changes := s.TakeChanges()
+	if len(changes) != 2 {
+		t.Fatalf("changes = %+v, want 2", changes)
+	}
+	set, del := changes[0], changes[1]
+	if set.Name != "session-id" || set.Action != "set" || set.Domain != ".amazon.fr" || set.Path != "/" || set.Host != "www.amazon.fr" {
+		t.Errorf("set change = %+v", set)
+	}
+	if del.Name != "gone" || del.Action != "deleted" || del.Path != "/photos" {
+		t.Errorf("delete change = %+v", del)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", changes), "secret-new") {
+		t.Errorf("a cookie value leaked into the change record")
+	}
+	if again := s.TakeChanges(); len(again) != 0 {
+		t.Errorf("changes not cleared: %+v", again)
 	}
 }

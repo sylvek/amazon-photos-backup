@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -215,6 +216,7 @@ func (d *Daemon) runCycle(ctx context.Context) (backup.Result, error) {
 
 	res, err := d.cycle(ctx)
 	d.status.Running = false
+	d.logCookieChanges()
 	if ctx.Err() != nil {
 		d.saveStatus()
 		return res, ctx.Err()
@@ -248,6 +250,25 @@ func (d *Daemon) runCycle(ctx context.Context) (backup.Result, error) {
 			"already_saved", res.Skipped, "adopted", res.Adopted, "failed", res.Failed, "unreachable", res.Unreachable, "bytes", res.Bytes)
 	}
 	return res, err
+}
+
+// logCookieChanges reports which cookies Amazon set or deleted, so that a
+// session that stops working can be traced to what changed. Values are
+// never logged.
+func (d *Daemon) logCookieChanges() {
+	if d.store == nil {
+		return
+	}
+	for _, c := range d.store.TakeChanges() {
+		attrs := []any{"name", c.Name, "action", c.Action, "host", c.Host, "domain", c.Domain, "path", c.Path}
+		if !c.Expires.IsZero() {
+			attrs = append(attrs, "expires", c.Expires.UTC().Format(time.RFC3339))
+		}
+		if c.MaxAge != 0 {
+			attrs = append(attrs, "max_age", c.MaxAge)
+		}
+		d.Log.Info("Amazon changed a session cookie", attrs...)
+	}
 }
 
 func (d *Daemon) fail(state string, err error, res backup.Result, title, message string) {
@@ -351,4 +372,58 @@ func (d *Daemon) notify(title, message string) bool {
 		return false
 	}
 	return true
+}
+
+// Diagnose calls the pages the session depends on and prints what Amazon
+// answers, without any cookie or token value, so that a session problem can
+// be investigated from the output alone. It saves the cookies Amazon sends
+// back, as a browser would.
+func Diagnose(ctx context.Context, cfg Config, w io.Writer) error {
+	release, err := lockState(cfg)
+	if err != nil {
+		if errors.Is(err, ErrBusy) {
+			return fmt.Errorf("%w; try again when the current run has finished", err)
+		}
+		return err
+	}
+	defer release()
+
+	store := amazon.NewStore(cfg.cookiePath())
+	if err := store.Load(); err != nil {
+		return fmt.Errorf("no saved session: %w", err)
+	}
+	cookies := store.Snapshot()
+	names := make([]string, 0, len(cookies))
+	for name := range cookies {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	fmt.Fprintf(w, "Stored cookies: %s\n", strings.Join(names, " "))
+	if missing := amazon.MissingCookies(cookies); len(missing) > 0 {
+		fmt.Fprintf(w, "Missing required cookies: %s\n", strings.Join(missing, ", "))
+	}
+	base, err := cfg.baseURL(cookies)
+	if err != nil {
+		return err
+	}
+	client, err := amazon.NewClient(amazon.Options{BaseURL: base, Store: store, UserAgent: cfg.UserAgent, Retries: 1})
+	if err != nil {
+		return err
+	}
+	ua := cfg.UserAgent
+	if ua == "" {
+		ua = "(default) " + amazon.DefaultUserAgent
+	}
+	fmt.Fprintf(w, "Site: %s\nUser-Agent: %s\n\n", base, ua)
+	for _, path := range []string{
+		"/photos/",
+		fmt.Sprintf("/photos/auth/token?_=%d", time.Now().UnixMilli()),
+		"/drive/v1/nodes?filters=isRoot:true&asset=ALL&tempLink=false&resourceVersion=V2&ContentType=JSON",
+	} {
+		fmt.Fprintln(w, client.Probe(ctx, path).String())
+	}
+	for _, c := range store.TakeChanges() {
+		fmt.Fprintf(w, "Cookie %s: %s (host %s, domain %q, path %q)\n", c.Action, c.Name, c.Host, c.Domain, c.Path)
+	}
+	return store.Save()
 }
