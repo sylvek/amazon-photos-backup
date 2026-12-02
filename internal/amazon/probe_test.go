@@ -45,3 +45,41 @@ func TestProbeReportsSigninRedirect(t *testing.T) {
 		t.Errorf("redirect to sign-in not reported: %s", r.String())
 	}
 }
+
+func TestFollowSigninRenewsSession(t *testing.T) {
+	f := amazontest.New(t)
+	f.RememberToken = "remember-me"
+	cookies := f.Cookies()
+	cookies["at-acbfr"] = "expired"
+	cookies["sst-acbfr"] = "remember-me"
+	c, store := newClient(t, f, cookies)
+
+	report := c.FollowSignin(context.Background(), "/photos/auth/token")
+	text := report.String()
+	if !report.Renewed || report.PasswordForm {
+		t.Fatalf("expected a silent renewal:\n%s", text)
+	}
+	if !strings.Contains(text, "/ap/signin") || !strings.Contains(text, "at-acbfr renewed") {
+		t.Errorf("report does not show the hops:\n%s", text)
+	}
+	if strings.Contains(text, "renewed-1") || strings.Contains(text, "remember-me") {
+		t.Errorf("report leaks a value:\n%s", text)
+	}
+	if store.Get("at-acbfr") == "expired" {
+		t.Errorf("new token not stored")
+	}
+	if err := c.Check(context.Background()); err != nil {
+		t.Errorf("API still refuses after renewal: %v", err)
+	}
+}
+
+func TestFollowSigninDetectsPasswordForm(t *testing.T) {
+	f := amazontest.New(t)
+	cookies := f.Cookies()
+	cookies["at-acbfr"] = "expired"
+	c, _ := newClient(t, f, cookies)
+	report := c.FollowSignin(context.Background(), "/photos/auth/token")
+	if report.Renewed || !report.PasswordForm {
+		t.Fatalf("expected a password form, no renewal:\n%s", report.String())
+	}
+}

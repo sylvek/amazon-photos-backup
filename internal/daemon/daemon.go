@@ -415,12 +415,21 @@ func Diagnose(ctx context.Context, cfg Config, w io.Writer) error {
 		ua = "(default) " + amazon.DefaultUserAgent
 	}
 	fmt.Fprintf(w, "Site: %s\nUser-Agent: %s\n\n", base, ua)
+	const apiPath = "/drive/v1/nodes?filters=isRoot:true&asset=ALL&tempLink=false&resourceVersion=V2&ContentType=JSON"
 	for _, path := range []string{
 		"/photos/",
 		fmt.Sprintf("/photos/auth/token?_=%d", time.Now().UnixMilli()),
-		"/drive/v1/nodes?filters=isRoot:true&asset=ALL&tempLink=false&resourceVersion=V2&ContentType=JSON",
+		apiPath,
 	} {
 		fmt.Fprintln(w, client.Probe(ctx, path).String())
+	}
+	if err := client.Check(ctx); errors.Is(err, amazon.ErrAuth) {
+		// The access token was refused. Try what a browser does: go through
+		// the sign-in page, which may hand out a new token by itself.
+		fmt.Fprintln(w, "Following the sign-in page, as a browser would:")
+		fmt.Fprintln(w, client.FollowSignin(ctx, "/photos/auth/token").String())
+		fmt.Fprintln(w, "API after renewal attempt:")
+		fmt.Fprintln(w, client.Probe(ctx, apiPath).String())
 	}
 	for _, c := range store.TakeChanges() {
 		fmt.Fprintf(w, "Cookie %s: %s (host %s, domain %q, path %q)\n", c.Action, c.Name, c.Host, c.Domain, c.Path)

@@ -62,10 +62,15 @@ type Fake struct {
 	DownloadAuthAs403 bool            // a dead session answers 403 (not 401) on downloads
 	RejectYearsBefore int             // search answers 400 for timeYear filters below this year
 	StallAPI          bool            // API sends headers, then never finishes the body
-	BadRequests       int             // number of 400 answers given
-	Requests          []Request
-	Downloads         map[string]int // node id → completed content requests
-	rotations         int
+	// RememberToken, when set, makes /ap/signin behave like Amazon with
+	// "keep me signed in": a request carrying sst-acbfr=RememberToken gets
+	// a new at-acbfr and is sent back where it came from, without a form.
+	RememberToken string
+	renewals      int
+	BadRequests   int // number of 400 answers given
+	Requests      []Request
+	Downloads     map[string]int // node id → completed content requests
+	rotations     int
 
 	api, cdn *httptest.Server
 }
@@ -177,8 +182,19 @@ func (f *Fake) serveAPI(w http.ResponseWriter, r *http.Request) {
 	f.Requests = append(f.Requests, Request{Path: r.URL.Path, Query: r.URL.Query(), Header: r.Header.Clone()})
 
 	if r.URL.Path == "/ap/signin" {
+		if c, err := r.Cookie("sst-acbfr"); err == nil && f.RememberToken != "" && c.Value == f.RememberToken {
+			f.renewals++
+			f.ValidAT = fmt.Sprintf("renewed-%d", f.renewals)
+			http.SetCookie(w, &http.Cookie{Name: "at-acbfr", Value: f.ValidAT, Path: "/"})
+			back := r.URL.Query().Get("openid.return_to")
+			if back == "" {
+				back = "/photos/"
+			}
+			http.Redirect(w, r, back, http.StatusFound)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprint(w, "<html>Sign in</html>")
+		fmt.Fprint(w, `<html><form><input type="password" name="password"></form></html>`)
 		return
 	}
 	if f.RotateSessionID {
@@ -187,7 +203,7 @@ func (f *Fake) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/photos/auth/token" {
 		if !f.authed(r) {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "unauthenticated"})
+			http.Redirect(w, r, "/ap/signin?openid.return_to="+url.QueryEscape("/photos/auth/token"), http.StatusFound)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"access_token": f.ValidAT, "expires_in": 3600, "token_type": "bearer"})

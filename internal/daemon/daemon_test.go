@@ -515,3 +515,31 @@ func TestDiagnose(t *testing.T) {
 		}
 	}
 }
+
+func TestDiagnoseTriesSilentRenewal(t *testing.T) {
+	f := amazontest.New(t)
+	f.RememberToken = "remember-me"
+	cfg := testConfig(t, f)
+	store := amazon.NewStore(filepath.Join(cfg.StateDir, "cookies.json"))
+	expired := f.Cookies()
+	expired["at-acbfr"] = "expired"
+	expired["sst-acbfr"] = "remember-me"
+	store.Replace(expired)
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := Diagnose(context.Background(), cfg, &out); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{"Following the sign-in page", "renewed without any password", "API after renewal", "status: 200"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output lacks %q:\n%s", want, text)
+		}
+	}
+	saved := amazon.NewStore(filepath.Join(cfg.StateDir, "cookies.json"))
+	if err := saved.Load(); err != nil || saved.Get("at-acbfr") == "expired" {
+		t.Errorf("renewed token not saved")
+	}
+}
