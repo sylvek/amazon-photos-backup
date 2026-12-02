@@ -22,8 +22,10 @@ const usage = `Usage: amazon-photos-backup [command]
 
 Commands:
   run           Back up on a schedule, forever (default)
+  login-device  Sign in once in a browser and register this service as a
+                device: the session then renews itself (recommended)
   login         Read browser cookies from standard input (or --file PATH),
-                check them with Amazon and save them
+                check them with Amazon and save them (expires after ~2 days)
   once          Run a single backup and exit
   status        Show the state of the backup
   diagnose      Show how Amazon answers with the saved session (no secrets
@@ -69,7 +71,7 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if command == "run" || command == "once" || command == "login" {
+	if command == "run" || command == "once" || command == "login" || command == "login-device" {
 		if err := daemon.Preflight(cfg); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 2
@@ -106,6 +108,13 @@ func run(args []string) int {
 		}
 		if err := daemon.Login(cfg, in, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "login failed:", err)
+			return 1
+		}
+		return 0
+
+	case "login-device":
+		if err := daemon.LoginDevice(ctx, cfg, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "login-device failed:", err)
 			return 1
 		}
 		return 0

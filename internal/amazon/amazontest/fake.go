@@ -67,10 +67,19 @@ type Fake struct {
 	// a new at-acbfr and is sent back where it came from, without a form.
 	RememberToken string
 	renewals      int
-	BadRequests   int // number of 400 answers given
-	Requests      []Request
-	Downloads     map[string]int // node id → completed content requests
-	rotations     int
+
+	// Device registration, as Amazon's mobile apps use it.
+	AuthCode            string // authorization code /auth/register accepts
+	RefreshToken        string // refresh token it hands out; empty once deregistered
+	RejectDeviceCookies bool   // cookies minted from the refresh token are refused by the API
+	Registrations       int
+	Deregistrations     int
+	Exchanges           int
+	minted              int
+	BadRequests         int // number of 400 answers given
+	Requests            []Request
+	Downloads           map[string]int // node id → completed content requests
+	rotations           int
 
 	api, cdn *httptest.Server
 }
@@ -81,6 +90,7 @@ func New(t TB) *Fake {
 		Content:       map[string][]byte{},
 		OwnerID:       "OWNER1",
 		ValidAT:       "valid-token",
+		AuthCode:      "good-code",
 		FailDownloads: map[string]int{},
 		Truncate:      map[string]bool{},
 		TruncateTimes: map[string]int{},
@@ -200,6 +210,23 @@ func (f *Fake) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if f.RotateSessionID {
 		f.rotations++
 		http.SetCookie(w, &http.Cookie{Name: "session-id", Value: fmt.Sprintf("rot-%d", f.rotations), Path: "/"})
+	}
+	switch r.URL.Path {
+	case "/auth/register":
+		f.register(w, r)
+		return
+	case "/auth/deregister":
+		if r.Header.Get("x-amz-access-token") == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "no token"})
+			return
+		}
+		f.Deregistrations++
+		f.RefreshToken = ""
+		writeJSON(w, http.StatusOK, map[string]any{"response": map[string]any{"success": map[string]any{}}})
+		return
+	case "/ap/exchangetoken/cookies":
+		f.exchange(w, r)
+		return
 	}
 	if r.URL.Path == "/photos/auth/token" {
 		if !f.authed(r) {
@@ -418,4 +445,74 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+// mintLocked issues a new access token, as Amazon does when it hands out
+// cookies for a registered device.
+func (f *Fake) mintLocked() string {
+	f.minted++
+	token := fmt.Sprintf("minted-%d", f.minted)
+	if !f.RejectDeviceCookies {
+		f.ValidAT = token
+	}
+	return token
+}
+
+func (f *Fake) deviceCookiesLocked() []map[string]string {
+	return []map[string]string{
+		{"Name": "at-acbfr", "Value": `"` + f.mintLocked() + `"`},
+		{"Name": "sess-at-acbfr", "Value": `"sess"`},
+		{"Name": "ubid-acbfr", "Value": "ubid-1"},
+		{"Name": "x-acbfr", "Value": `"x"`},
+	}
+}
+
+func (f *Fake) register(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RequestedTokenType []string `json:"requested_token_type"`
+		RegistrationData   struct {
+			DeviceType   string `json:"device_type"`
+			DeviceSerial string `json:"device_serial"`
+		} `json:"registration_data"`
+		AuthData struct {
+			ClientID          string `json:"client_id"`
+			AuthorizationCode string `json:"authorization_code"`
+			CodeVerifier      string `json:"code_verifier"`
+			ClientDomain      string `json:"client_domain"`
+		} `json:"auth_data"`
+	}
+	if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"response": map[string]any{"error": map[string]any{"code": "InvalidInput"}}})
+		return
+	}
+	if body.AuthData.AuthorizationCode != f.AuthCode || body.AuthData.CodeVerifier == "" ||
+		body.RegistrationData.DeviceType != "A2CZJZGLK2JJVM" || body.AuthData.ClientDomain != "DeviceLegacy" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"response": map[string]any{"error": map[string]any{"code": "InvalidValue", "message": "bad code"}}})
+		return
+	}
+	f.Registrations++
+	f.RefreshToken = fmt.Sprintf("Atnr|refresh-%d", f.Registrations)
+	writeJSON(w, http.StatusOK, map[string]any{"response": map[string]any{"success": map[string]any{
+		"tokens": map[string]any{
+			"bearer":          map[string]any{"access_token": "Atna|access", "refresh_token": f.RefreshToken, "expires_in": "3600"},
+			"website_cookies": f.deviceCookiesLocked(),
+		},
+		"extensions": map[string]any{"device_info": map[string]any{"device_name": "Audible for iPhone"}},
+	}}})
+}
+
+func (f *Fake) exchange(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.ParseForm() != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"message": "bad request"})
+		return
+	}
+	if f.RefreshToken == "" || r.PostForm.Get("source_token") != f.RefreshToken ||
+		r.PostForm.Get("requested_token_type") != "auth_cookies" || r.PostForm.Get("source_token_type") != "refresh_token" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"response": map[string]any{"error": map[string]any{"code": "InvalidToken", "message": "token revoked"}}})
+		return
+	}
+	f.Exchanges++
+	writeJSON(w, http.StatusOK, map[string]any{"response": map[string]any{"tokens": map[string]any{
+		"cookies": map[string]any{r.PostForm.Get("domain"): f.deviceCookiesLocked()},
+	}}})
 }

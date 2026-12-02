@@ -88,9 +88,15 @@ type Daemon struct {
 	Config   Config
 	Log      *slog.Logger
 	AuthPoll time.Duration // how often to look for new cookies while logged out; default 30s
+	// RenewAfter: with a registered device, a session refused this long
+	// after its cookies were renewed is renewed again at once instead of
+	// waiting for a login; default 10 minutes.
+	RenewAfter time.Duration
 
-	store  *amazon.Store
-	status Status
+	store       *amazon.Store
+	status      Status
+	lastRenewal time.Time
+	lastErr     error
 }
 
 // Once performs a single backup cycle and records its outcome.
@@ -139,6 +145,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.Log.Info("backup daemon started", "backup_dir", d.Config.BackupDir, "interval", d.Config.Interval.String())
 	for {
 		_, err := d.runCycle(ctx)
+		d.lastErr = err
 		if ctx.Err() != nil {
 			d.Log.Info("shutting down")
 			return nil
@@ -147,6 +154,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case errors.Is(err, ErrBusy):
 			d.Log.Warn("another backup is running on this data directory; waiting")
 			sleep(ctx, min(d.Config.Interval, time.Minute))
+		case errors.Is(err, amazon.ErrAuth) && d.canRenew():
+			d.Log.Info("session refused during the run; renewing it from the registered device")
 		case errors.Is(err, amazon.ErrAuth):
 			d.waitForCookies(ctx)
 		case err != nil:
@@ -298,14 +307,33 @@ func (d *Daemon) cycle(ctx context.Context) (backup.Result, error) {
 	var res backup.Result
 	// Always start from the file: it holds the latest login, and reloading
 	// discards cookies a refusal may have cleared in memory.
-	if err := d.store.Load(); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return res, fmt.Errorf("no cookies saved yet: %w", amazon.ErrAuth)
-		}
+	if err := d.store.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return res, fmt.Errorf("reading cookies: %w", err)
 	}
+	device, err := loadDevice(d.Config)
+	if err != nil {
+		return res, err
+	}
+	if device != nil {
+		// A registered device trades its refresh token for fresh cookies
+		// at every run, so the session never gets old.
+		fresh, err := amazon.ExchangeCookies(ctx, d.Config.deviceEndpoints(device.TLD), device.RefreshToken)
+		if err != nil {
+			if errors.Is(err, amazon.ErrAuth) {
+				return res, fmt.Errorf("%w: %w", errDeviceRevoked, err)
+			}
+			return res, err
+		}
+		d.store.Merge(fresh)
+		if err := d.store.Save(); err != nil {
+			d.Log.Error("cannot save renewed cookies", "err", err)
+		}
+		d.lastRenewal = time.Now()
+	} else if d.store.Len() == 0 {
+		return res, fmt.Errorf("no session saved yet: %w", amazon.ErrAuth)
+	}
 	cookies := d.store.Snapshot()
-	if missing := amazon.MissingCookies(cookies); len(missing) > 0 {
+	if missing := amazon.MissingCookies(cookies); len(missing) > 0 && device == nil {
 		return res, fmt.Errorf("saved cookies are incomplete (%s): %w", strings.Join(missing, ", "), amazon.ErrAuth)
 	}
 	base, err := d.Config.baseURL(cookies)
@@ -399,6 +427,13 @@ func Diagnose(ctx context.Context, cfg Config, w io.Writer) error {
 	}
 	sort.Strings(names)
 	fmt.Fprintf(w, "Stored cookies: %s\n", strings.Join(names, " "))
+	if dev, err := loadDevice(cfg); err != nil {
+		fmt.Fprintf(w, "Registered device: unreadable (%v)\n", err)
+	} else if dev != nil {
+		fmt.Fprintf(w, "Registered device: yes, since %s (cookies are renewed at every run)\n", dev.Registered.Format("2006-01-02 15:04"))
+	} else {
+		fmt.Fprintln(w, "Registered device: no (browser cookies only; they expire after about two days)")
+	}
 	if missing := amazon.MissingCookies(cookies); len(missing) > 0 {
 		fmt.Fprintf(w, "Missing required cookies: %s\n", strings.Join(missing, ", "))
 	}

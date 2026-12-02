@@ -274,3 +274,16 @@ func (j *jar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 
 // Path is the file the store persists to.
 func (s *Store) Path() string { return s.path }
+
+// Merge sets the given cookies, keeping the others; used when Amazon hands
+// out fresh cookies for a registered device.
+func (s *Store) Merge(cookies map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, v := range cookies {
+		if s.cookies[k] != v {
+			s.cookies[k] = v
+			s.dirty = true
+		}
+	}
+}

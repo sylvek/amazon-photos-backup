@@ -3,9 +3,10 @@
 Continuously backs up your whole Amazon Photos library (photos and videos,
 full-resolution originals) to a local disk.
 
-You authenticate **once**, by handing over the cookies of your browser
-session. The service then runs in the background in Docker, keeps the session
-on disk, and picks up by itself after a reboot.
+You sign in **once**, in a browser. The service registers itself on your
+account as a device, the way Amazon's mobile apps do, and from then on renews
+its session by itself. It runs in the background in Docker and picks up by
+itself after a reboot.
 
 > **Good to know.** Amazon Photos has no public API. This program uses the
 > website's internal, undocumented API: it can change without notice and break
@@ -32,24 +33,7 @@ The container runs as your own user, so the photos belong to you on the host.
 Do create `data` yourself: otherwise Docker creates it as `root` and the
 service cannot write to it.
 
-### 2. Copy the cookies from your browser
-
-1. Open a **private browsing window** and sign in at
-   <https://www.amazon.fr/photos> (or your country's Amazon site) with
-   "Keep me signed in" checked.
-2. Open the developer tools (F12), go to the **Network** tab, and reload the
-   page.
-3. Click a request to `www.amazon.fr` (for instance one whose URL contains
-   `drive/v1`), then under **Request Headers** copy the full value of the
-   `Cookie` header.
-4. Paste it into a file named `cookies.txt`.
-5. Close the private window **without signing out**: signing out would
-   invalidate the session you just copied.
-
-`document.cookie` in the console is not enough: the authentication cookie
-(`at-acbfr`) is `HttpOnly` and does not show up there.
-
-### 3. Get the image and log in
+### 2. Get the image
 
 The image is published by CI to `ghcr.io/sylvek/amazon-photos-backup`
 (amd64 and arm64):
@@ -64,16 +48,42 @@ Or, to build it yourself from the sources:
 docker compose build
 ```
 
+### 3. Sign in once
+
+```bash
+docker compose run --rm amazon-photos-backup login-device
+```
+
+1. The command prints an Amazon sign-in address. Open it in any browser,
+   on a computer or a phone.
+2. Sign in (password, then the code if Amazon asks for one).
+3. You land on a page that looks like an error ("page not found"). That is
+   expected: copy the full address of that page from the address bar.
+4. Paste it into the command and press Enter.
+
+The service registers itself as a device named **"Audible for iPhone"**: the
+registration flow it uses is that of the Audible app, the one that is
+publicly documented. It then checks that Amazon Photos accepts the session.
+If not, it removes the device again and saves nothing.
+
+To revoke the access at any time, remove that device from **Your account →
+Your devices** on Amazon.
+
+<details>
+<summary>Alternative: browser cookies (expire after about two days)</summary>
+
+Copy the full value of the `Cookie` request header of a request to
+`www.amazon.fr` (developer tools, Network tab, Raw headers) into
+`cookies.txt`, then:
+
 ```bash
 docker compose run --rm -T amazon-photos-backup login < cookies.txt
 ```
 
-```bash
-rm cookies.txt
-```
+Amazon stops accepting such a session after about two days and asks for the
+password again, so this has to be repeated regularly.
 
-The `login` command checks the cookies with Amazon before saving them. If
-they are rejected, nothing is written.
+</details>
 
 ### 4. Start the service
 
@@ -109,10 +119,12 @@ intervals.
 
 ## When the session expires
 
-The service logs the error, switches to `auth_required`, sends a notification
-if `NOTIFY_URL` is set, and waits. Repeat steps 2 and 3 (`cookies.txt`, then
-`login`): the running service notices the new cookies within 30 seconds and
-resumes where it stopped. There is no need to restart it.
+With a registered device, the service trades its device token for fresh
+cookies at every run, and again at once if Amazon refuses the session during
+a run. It only switches to `auth_required` if the device itself was removed
+from the account (or the password changed): run `login-device` again. The
+running service notices the new session within 30 seconds; there is no need
+to restart it.
 
 If sessions keep expiring after a few days, run the diagnostic and keep its
 output: it shows how Amazon answers with the saved session, without printing
@@ -164,8 +176,9 @@ Environment variables, set in `docker-compose.yml`:
 
 ## Security
 
-- `data/state/cookies.json` gives access to your Amazon account. It is created
-  with mode `0600`; do not share it and do not commit it.
+- `data/state/device.json` and `data/state/cookies.json` give access to your
+  Amazon account. They are created with mode `0600`; do not share them and do
+  not commit them. Removing the device from your Amazon account revokes them.
 - Cookies are only ever sent to `amazon.<tld>` and its subdomains, never to
   the content servers Amazon redirects downloads to.
 - The container runs unprivileged, with a read-only filesystem outside
