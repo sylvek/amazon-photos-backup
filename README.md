@@ -17,21 +17,25 @@ itself after a reboot.
 
 ## Getting started
 
-Requirement: Docker with the Compose plugin.
+Requirement: Docker. The commands below use plain `docker run`; a
+`docker-compose.yml` is also provided if you prefer Compose.
 
 ### 1. Prepare the data directory
 
+Pick a directory for the backup and its state, and create it yourself
+(otherwise Docker creates it as `root` and the service cannot write to it):
+
 ```bash
-mkdir -p data
+mkdir -p ~/amazon-photos-backup/data
 ```
 
 ```bash
-printf 'PUID=%s\nPGID=%s\n' "$(id -u)" "$(id -g)" > .env
+cd ~/amazon-photos-backup
 ```
 
-The container runs as your own user, so the photos belong to you on the host.
-Do create `data` yourself: otherwise Docker creates it as `root` and the
-service cannot write to it.
+Every command below runs from this directory and mounts `./data` as `/data`.
+The container runs with your own user and group (`--user`), so the photos
+belong to you on the host. Use the same `--user` in every command.
 
 ### 2. Get the image
 
@@ -39,27 +43,27 @@ The image is published by CI to `ghcr.io/sylvek/amazon-photos-backup`
 (amd64 and arm64):
 
 ```bash
-docker compose pull
-```
-
-Or, to build it yourself from the sources:
-
-```bash
-docker compose build
+docker pull ghcr.io/sylvek/amazon-photos-backup:latest
 ```
 
 ### 3. Sign in once
 
 ```bash
-docker compose run --rm amazon-photos-backup login-device
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/data:/data" \
+  ghcr.io/sylvek/amazon-photos-backup:latest login-device
 ```
 
 1. The command prints an Amazon sign-in address. Open it in any browser,
    on a computer or a phone.
 2. Sign in (password, then the code if Amazon asks for one).
 3. You land on a page that looks like an error ("page not found"). That is
-   expected: copy the full address of that page from the address bar.
-4. Paste it into the command and press Enter.
+   expected: copy the full address of that page from the address bar. It
+   contains `openid.oa2.authorization_code=`.
+4. Paste it into the command and press Enter. Do it right away: the code
+   works only once and expires after a few minutes. If it has expired, run
+   the command again.
 
 The service registers itself as a device named **"Audible for iPhone"**: the
 registration flow it uses is that of the Audible app, the one that is
@@ -69,15 +73,27 @@ If not, it removes the device again and saves nothing.
 To revoke the access at any time, remove that device from **Your account →
 Your devices** on Amazon.
 
+The sign-in uses `amazon.fr`. For another Amazon site, add
+`-e AMAZON_TLD=de` (or `co.uk`, `com`, `it`, `es`…) to this command and to
+the one in step 4.
+
 <details>
 <summary>Alternative: browser cookies (expire after about two days)</summary>
 
 Copy the full value of the `Cookie` request header of a request to
 `www.amazon.fr` (developer tools, Network tab, Raw headers) into
-`cookies.txt`, then:
+`cookies.txt` with a text editor (a terminal cuts pasted lines at 4096
+characters), then:
 
 ```bash
-docker compose run --rm -T amazon-photos-backup login < cookies.txt
+docker run --rm -i \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/data:/data" \
+  ghcr.io/sylvek/amazon-photos-backup:latest login < cookies.txt
+```
+
+```bash
+rm cookies.txt
 ```
 
 Amazon stops accepting such a session after about two days and asks for the
@@ -88,21 +104,55 @@ password again, so this has to be repeated regularly.
 ### 4. Start the service
 
 ```bash
-docker compose up -d
+docker run -d --name amazon-photos-backup \
+  --restart unless-stopped \
+  --user "$(id -u):$(id -g)" \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  -e TZ=Europe/Paris \
+  -v "$PWD/data:/data" \
+  ghcr.io/sylvek/amazon-photos-backup:latest
 ```
 
-The first backup starts right away. The following ones run every 6 hours.
-Thanks to `restart: unless-stopped`, the service comes back with the machine,
-without a new login.
+The first backup starts right away (the inventory alone takes a few minutes
+on a large library). The following ones run every 6 hours. Thanks to
+`--restart unless-stopped`, the service comes back with the machine, without
+a new login. Options such as `SYNC_INTERVAL` are added with `-e`; see
+[Configuration](#configuration).
+
+### Updating
+
+Run from the same directory:
+
+```bash
+docker pull ghcr.io/sylvek/amazon-photos-backup:latest
+```
+
+```bash
+docker rm -f amazon-photos-backup
+```
+
+Then run the command of step 4 again. The session and the index live in
+`data` and are kept; files already backed up are not downloaded again.
+
+### If the container cannot reach Amazon
+
+If `login-device` or the logs show `dial tcp: lookup www.amazon.fr … i/o
+timeout`, containers cannot use your DNS server (common with a local DNS
+such as Pi-hole). Either add `--dns 1.1.1.1` (or your router's address) to
+every `docker run`, or add `--network host`, which uses the host's network
+and DNS directly.
 
 ## Monitoring
 
 ```bash
-docker compose logs -f
+docker logs -f amazon-photos-backup
 ```
 
+Progress is logged every 50 files. `Ctrl+C` stops following the logs, not the
+service.
+
 ```bash
-docker compose exec amazon-photos-backup amazon-photos-backup status
+docker exec amazon-photos-backup amazon-photos-backup status
 ```
 
 `docker ps` also shows the container's health. It turns `unhealthy` when the
@@ -115,18 +165,18 @@ intervals.
 | `ok`            | everything is backed up                                           |
 | `degraded`      | the backup finished, but some items failed (see `status`)         |
 | `error`         | the last backup could not complete; it is retried automatically   |
-| `auth_required` | Amazon rejects the session: the login step must be done again     |
+| `auth_required` | Amazon rejects the session: run `login-device` again (step 3)     |
 
 ## When the session expires
 
 With a registered device, the service trades its device token for fresh
 cookies at every run, and again at once if Amazon refuses the session during
 a run. It only switches to `auth_required` if the device itself was removed
-from the account (or the password changed): run `login-device` again. The
-running service notices the new session within 30 seconds; there is no need
-to restart it.
+from the account (or the password changed): run `login-device` again (step 3),
+from the same directory. The running service notices the new session within
+30 seconds; there is no need to restart it.
 
-If sessions keep expiring after a few days, run the diagnostic and keep its
+If sessions keep expiring, run the diagnostic and keep its
 output: it shows how Amazon answers with the saved session, without printing
 any cookie or token value.
 
@@ -139,7 +189,7 @@ The logs also list every cookie Amazon sets or deletes (names only):
 
 ## Configuration
 
-Environment variables, set in `docker-compose.yml`:
+Environment variables, passed with `-e NAME=value` to `docker run` (step 4):
 
 | Variable               | Default        | Purpose                                                              |
 |------------------------|----------------|----------------------------------------------------------------------|
